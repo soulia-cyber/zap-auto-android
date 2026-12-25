@@ -48,6 +48,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         atualizar.intValue++
+        // Religa a leitura de notificações (o Android às vezes desliga depois de instalar ou atualizar).
+        if (temAcessoNotificacoes()) runCatching {
+            android.service.notification.NotificationListenerService.requestRebind(
+                android.content.ComponentName(this, ZapListener::class.java)
+            )
+        }
     }
 
     private fun temAcessoNotificacoes() =

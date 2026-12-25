@@ -13,47 +13,94 @@ import java.util.concurrent.ConcurrentHashMap
 class ZapListener : NotificationListenerService() {
 
     private val pacotes = setOf("com.whatsapp", "com.whatsapp.w4b")
-    /** Horário da última mensagem já tratada, por contato (evita responder duas vezes). */
-    private val vistos = ConcurrentHashMap<String, Long>()
+    /** Texto da última mensagem já tratada, por contato (evita responder duas vezes). */
+    private val vistos = ConcurrentHashMap<String, String>()
+    private var ultimoLog = ""
+
+    /** Registra no quadro Atividade, sem repetir a mesma linha seguida. */
+    private fun diag(txt: String) {
+        if (txt == ultimoLog) return
+        ultimoLog = txt
+        Historico(this).log(txt)
+    }
+
+    override fun onListenerConnected() {
+        diag("✅ Serviço conectado: lendo notificações do WhatsApp")
+    }
+
+    override fun onListenerDisconnected() {
+        diag("⚠ Serviço desconectado pelo Android. Abra o app para religar.")
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName !in pacotes) return
+        try {
+            tratar(sbn)
+        } catch (e: Exception) {
+            diag("Erro ao ler notificação: ${e.message}")
+        }
+    }
+
+    private fun tratar(sbn: StatusBarNotification) {
         val n = sbn.notification ?: return
-        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
-
         val cfg = Config(this)
-        if (!cfg.ligado) return
-
-        val acao = acaoResponder(n) ?: return
-        val estilo = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
         val extras = n.extras
+        val titulo = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() ?: "?"
+
+        if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return // resumo "3 conversas": ignora calado
+        if (!cfg.ligado) { diag("Chegou mensagem de $titulo, mas o atendimento está DESLIGADO"); return }
+
+        val estilo = NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(n)
         val grupo = estilo?.isGroupConversation == true ||
             extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
-        if (grupo && !cfg.responderGrupos) return
 
-        val contato = (estilo?.conversationTitle?.toString()
-            ?: extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
-            ?: extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
-            ?: return).replace(Regex("\\s*\\(\\d+ (mensagens|messages)\\)$"), "").trim()
-        if (contato.isEmpty() || contato.lowercase() in cfg.listaIgnorados()) return
-        if (contato.equals("WhatsApp", true) || contato.equals("WhatsApp Business", true)) return
+        val contato = (estilo?.conversationTitle?.toString()?.takeIf { it.isNotBlank() }
+            ?: extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.takeIf { it.isNotBlank() }
+            ?: titulo)
+            .replace(Regex("\\s*\\(\\d+ (mensagens|messages|mensagem|message)\\)$"), "").trim()
 
-        val ultimo = vistos[contato] ?: (System.currentTimeMillis() - 10 * 60_000L)
-        val novas: List<Pair<Long, String>> = if (estilo != null) {
-            estilo.messages
-                .filter { it.person != null && it.person?.name?.toString() != "Você" && it.person?.name?.toString() != "You" }
-                .filter { it.timestamp > ultimo }
-                .mapNotNull { m -> m.text?.toString()?.takeIf { it.isNotBlank() }?.let { m.timestamp to it } }
-        } else {
-            val t = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
-            if (t.isNullOrBlank() || sbn.postTime <= ultimo) emptyList() else listOf(sbn.postTime to t)
+        if (contato.isEmpty() || contato == "?" || contato.equals("WhatsApp", true) || contato.equals("WhatsApp Business", true)) {
+            diag("Notificação do WhatsApp sem nome de contato (\"$titulo\"): ignorada")
+            return
         }
-        // Se a última mensagem da conversa é sua, não responde (você já está atendendo).
-        val ultimaEhMinha = estilo?.messages?.lastOrNull()?.person == null && estilo != null
-        if (novas.isEmpty() || ultimaEhMinha) return
+        if (grupo && !cfg.responderGrupos) { diag("$contato é grupo: ignorado (grupos desligados)"); return }
+        if (contato.lowercase() in cfg.listaIgnorados()) { diag("$contato está na lista de nunca responder"); return }
 
-        vistos[contato] = novas.maxOf { it.first }
-        Atendente.receber(this, contato, novas.map { it.second }, acao)
+        val acao = acaoResponder(n)
+        if (acao == null) {
+            diag("$contato: a notificação não tem botão Responder. Ative as notificações de conversa no WhatsApp.")
+            return
+        }
+
+        // Mensagens do cliente nesta notificação (as suas próprias são ignoradas).
+        val doCliente: List<String> = if (estilo != null && estilo.messages.isNotEmpty()) {
+            val ultima = estilo.messages.last()
+            if (ehMinha(ultima, estilo)) { diag("$contato: última mensagem é sua, não respondo"); return }
+            estilo.messages.takeLastWhile { !ehMinha(it, estilo) }
+                .mapNotNull { it.text?.toString()?.takeIf { t -> t.isNotBlank() } }
+        } else {
+            listOfNotNull(extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.takeIf { it.isNotBlank() })
+        }
+        if (doCliente.isEmpty()) { diag("$contato: notificação sem texto"); return }
+
+        // Pega só o que ainda não foi tratado.
+        val ja = vistos[contato]
+        val idx = if (ja == null) -1 else doCliente.lastIndexOf(ja)
+        val novas = if (idx >= 0) doCliente.drop(idx + 1) else doCliente.takeLast(3)
+        if (novas.isEmpty()) return // mesma notificação atualizada, nada novo
+
+        vistos[contato] = doCliente.last()
+        diag("📩 $contato: \"${novas.last().take(40)}\" — respondo em ${cfg.esperaSegundos}s")
+        Atendente.receber(this, contato, novas, acao)
+    }
+
+    /** No MessagingStyle, mensagem sem remetente (ou com o seu nome) é sua. */
+    private fun ehMinha(m: NotificationCompat.MessagingStyle.Message, estilo: NotificationCompat.MessagingStyle): Boolean {
+        // Se nenhuma mensagem tem remetente, o WhatsApp não informou: todas são do cliente.
+        if (estilo.messages.all { it.person == null }) return false
+        val nome = m.person?.name?.toString() ?: return true
+        val eu = estilo.user.name?.toString()
+        return nome == eu || nome == "Você" || nome == "You"
     }
 
     /** Acha o botão "Responder" (com campo de texto) da notificação. */

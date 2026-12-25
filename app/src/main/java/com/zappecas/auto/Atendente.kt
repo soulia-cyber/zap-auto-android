@@ -50,7 +50,10 @@ object Atendente {
         val hist = Historico(ctx)
         lote.forEach { hist.salvar(contato, true, it) }
 
-        if (!cfg.ligado || cfg.pausado(contato) || !cfg.dentroDoHorario()) return
+        if (!cfg.ligado) { hist.log("$contato: atendimento foi desligado, não respondi"); return }
+        if (cfg.pausado(contato)) { hist.log("$contato: está com você (IA pausada), não respondi"); return }
+        if (!cfg.dentroDoHorario()) { hist.log("$contato: fora do horário configurado, não respondi"); return }
+        hist.log("🤖 $contato: pedindo resposta à IA…")
 
         // Cliente pediu atendente: para a IA por 12h e avisa você.
         if (lote.any { it.contains("atendente", ignoreCase = true) }) {
@@ -98,7 +101,7 @@ object Atendente {
         }.toList()
 
     private fun enviar(ctx: Context, contato: String, acao: Notification.Action, texto: String, hist: Historico) {
-        val entradas = acao.remoteInputs ?: return
+        val entradas = acao.remoteInputs ?: run { hist.log("$contato: botão Responder sem campo de texto"); return }
         val intent = Intent()
         val dados = Bundle()
         entradas.forEach { dados.putCharSequence(it.resultKey, texto) }
@@ -106,7 +109,7 @@ object Atendente {
         try {
             acao.actionIntent.send(ctx, 0, intent)
             hist.salvar(contato, false, texto)
-            hist.log("Respondido $contato")
+            hist.log("✅ Respondido $contato")
         } catch (e: PendingIntent.CanceledException) {
             hist.log("Não deu para responder $contato (notificação expirou)")
         }
