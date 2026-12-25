@@ -155,7 +155,7 @@ class MainActivity : ComponentActivity() {
                     startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
                 }) { Text("Abrir Google AI Studio") }
                 Campo("Chave do Gemini", chave) { chave = it }
-                if (cfg.modelo.isNotBlank()) Text("Modelo em uso: ${cfg.modelo}", fontSize = 14.sp, color = Color.Gray)
+                Text("Se um modelo grátis atingir o limite do dia, o app passa sozinho para outro.", fontSize = 14.sp, color = Color.Gray)
             }
 
             // ---------- Margem ----------
@@ -209,8 +209,10 @@ class MainActivity : ComponentActivity() {
                     escopo.launch {
                         resultadoTeste = withContext(Dispatchers.IO) {
                             try {
-                                val r = Gemini(cfg).responder(listOf(true to teste))
-                                val extra = if (r.consultas.isNotEmpty()) "\n\n(consultou: ${r.consultas.joinToString()})" else ""
+                                val ia = Gemini(cfg)
+                                val r = ia.responder(listOf(true to teste))
+                                val extra = (if (r.consultas.isNotEmpty()) "\n\n(consultou: ${r.consultas.joinToString()})" else "") +
+                                    "\n(IA usada: ${ia.modeloUsado})"
                                 r.texto + extra
                             } catch (e: Exception) { "Erro: ${e.message}" }
                         }

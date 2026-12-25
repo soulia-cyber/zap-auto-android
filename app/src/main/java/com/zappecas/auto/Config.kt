@@ -93,6 +93,16 @@ class Config(context: Context) {
         .filter { it.startsWith("pausa:") && (p.getLong(it, 0L) > System.currentTimeMillis()) }
         .map { it.removePrefix("pausa:") }
 
+    // ---- Modelos da IA (troca automática quando um atinge o limite grátis) ----
+    var listaModelos: String
+        get() = p.getString("listaModelos", "") ?: ""
+        set(v) = p.edit().putString("listaModelos", v).putLong("listaModelosEm", System.currentTimeMillis()).apply()
+    val listaModelosEm: Long get() = p.getLong("listaModelosEm", 0L)
+
+    fun bloquearModelo(modelo: String, ms: Long) =
+        p.edit().putLong("bloq:$modelo", System.currentTimeMillis() + ms).apply()
+    fun modeloBloqueado(modelo: String): Boolean = p.getLong("bloq:$modelo", 0L) > System.currentTimeMillis()
+
     // ---- Preço ----
     fun precoCliente(fornecedor: Double): Double {
         var v = fornecedor * multiplicador + somar

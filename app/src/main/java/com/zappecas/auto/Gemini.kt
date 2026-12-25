@@ -29,24 +29,76 @@ class Gemini(private val cfg: Config) {
 
     class ErroGemini(val codigo: Int, msg: String) : Exception(msg)
 
-    /** Escolhe o modelo Flash mais novo que a chave grátis pode usar. */
-    fun escolherModelo(): String {
+    /**
+     * Lista os modelos grátis em ordem de preferência:
+     * Flash mais novo primeiro, depois os Flash-Lite (limite diário maior), depois os de teste.
+     */
+    fun listarModelos(forcar: Boolean = false): List<String> {
+        if (!forcar && cfg.listaModelos.isNotBlank() && System.currentTimeMillis() - cfg.listaModelosEm < 24 * 3600_000L)
+            return cfg.listaModelos.split(",")
         val j = chamar("GET", "$base/models?pageSize=200")
         val arr = j.optJSONArray("models") ?: JSONArray()
-        val candidatos = (0 until arr.length()).map { arr.getJSONObject(it) }
+        val todos = (0 until arr.length()).map { arr.getJSONObject(it) }
             .filter { "generateContent" in (it.optJSONArray("supportedGenerationMethods")?.toString() ?: "") }
             .map { it.getString("name").removePrefix("models/") }
-            .filter { "flash" in it && listOf("image", "tts", "live", "audio", "embedding", "thinking").none { r -> r in it } }
-        // Prefere versões estáveis e não "lite"; se não houver, aceita as outras.
-        val nomes = candidatos.filter { n -> listOf("lite", "exp", "preview").none { it in n } }
-            .ifEmpty { candidatos.filter { "lite" !in it } }
-            .ifEmpty { candidatos }
-        // Ordena pela versão (ex.: gemini-3.8-flash > gemini-3.6-flash)
+            .filter { "flash" in it && listOf("image", "tts", "live", "audio", "embedding", "thinking", "native").none { r -> r in it } }
         val versao = { n: String -> Regex("""(\d+(?:\.\d+)?)""").find(n)?.value?.toDoubleOrNull() ?: 0.0 }
-        val escolhido = nomes.maxWithOrNull(compareBy<String>({ versao(it) }, { -it.length }))
-            ?: throw Exception("Nenhum modelo Flash disponível para esta chave.")
-        cfg.modelo = escolhido
-        return escolhido
+        val porVersao = compareByDescending<String> { versao(it) }.thenBy { it.length }
+        val teste = { n: String -> "exp" in n || "preview" in n }
+        val flash = todos.filter { "lite" !in it && !teste(it) }.sortedWith(porVersao)
+        val lite = todos.filter { "lite" in it && !teste(it) }.sortedWith(porVersao)
+        val resto = todos.filter { teste(it) }.sortedWith(porVersao)
+        val lista = (flash + lite + resto).distinct()
+        if (lista.isEmpty()) throw Exception("Nenhum modelo grátis disponível para esta chave.")
+        cfg.listaModelos = lista.joinToString(",")
+        return lista
+    }
+
+    /** Quanto tempo esperar, lendo "Please retry in 2h20m11s" da mensagem de erro. */
+    private fun tempoDeEspera(msg: String, padraoMs: Long): Long {
+        val m = Regex("""retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?""").find(msg) ?: return padraoMs
+        val h = m.groupValues[1].toLongOrNull() ?: 0
+        val min = m.groupValues[2].toLongOrNull() ?: 0
+        val s = m.groupValues[3].toDoubleOrNull() ?: 0.0
+        val total = (h * 3600 + min * 60) * 1000 + (s * 1000).toLong()
+        return if (total > 0) total else padraoMs
+    }
+
+    /** Modelo que respondeu por último (aparece no quadro Atividade). */
+    var modeloUsado = ""
+        private set
+
+    /** Tenta os modelos em ordem; pula o que estiver no limite ou sobrecarregado. */
+    private fun gerar(corpo: JSONObject): JSONObject {
+        val ordem = (listOf(cfg.modelo).filter { it.isNotBlank() } + listarModelos()).distinct()
+        var ultimoErro = ""
+        for (modelo in ordem) {
+            if (cfg.modeloBloqueado(modelo)) continue
+            for (tentativa in 1..2) {
+                try {
+                    val r = chamar("POST", "$base/models/$modelo:generateContent", corpo)
+                    modeloUsado = modelo
+                    return r
+                } catch (e: ErroGemini) {
+                    ultimoErro = "$modelo: ${e.message?.take(120)}"
+                    when (e.codigo) {
+                        429 -> { cfg.bloquearModelo(modelo, tempoDeEspera(e.message ?: "", 3600_000L)); break }
+                        500, 503 -> {
+                            if (tentativa == 1) { Thread.sleep(3000); continue }
+                            cfg.bloquearModelo(modelo, 2 * 60_000L); break
+                        }
+                        404, 400 -> {
+                            if (e.codigo == 400 && "API key" !in (e.message ?: "")) throw e
+                            if (e.codigo == 404) { cfg.bloquearModelo(modelo, 24 * 3600_000L); cfg.listaModelos = ""; break }
+                            throw Exception("Chave do Gemini inválida. Confira nos ajustes.")
+                        }
+                        401, 403 -> throw Exception("Chave do Gemini recusada (${e.codigo}). Confira nos ajustes.")
+                        else -> throw e
+                    }
+                }
+            }
+        }
+        throw Exception("Todos os modelos grátis estão no limite ou lotados agora. Último: $ultimoErro")
     }
 
     private fun instrucoes(): String = """
@@ -93,7 +145,6 @@ Regras:
 
         val permitidos = mutableSetOf<Double>()
         val consultas = mutableListOf<String>()
-        var modelo = cfg.modelo.ifBlank { escolherModelo() }
 
         repeat(4) {
             val corpo = JSONObject()
@@ -101,12 +152,7 @@ Regras:
                 .put("contents", contents)
                 .put("tools", JSONArray().put(ferramenta))
                 .put("generationConfig", JSONObject().put("temperature", 0.6))
-            val r = try {
-                chamar("POST", "$base/models/$modelo:generateContent", corpo)
-            } catch (e: ErroGemini) {
-                if (e.codigo == 404) { modelo = escolherModelo(); chamar("POST", "$base/models/$modelo:generateContent", corpo) }
-                else throw e
-            }
+            val r = gerar(corpo)
             val conteudo = r.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")
                 ?: throw Exception("A IA não respondeu (pode ter sido bloqueado pelo filtro).")
             val partes = conteudo.optJSONArray("parts") ?: JSONArray()

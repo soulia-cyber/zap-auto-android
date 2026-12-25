@@ -59,7 +59,8 @@ class ZapListener : NotificationListenerService() {
             ?: titulo)
             .replace(Regex("\\s*\\(\\d+ (mensagens|messages|mensagem|message)\\)$"), "").trim()
 
-        if (contato.isEmpty() || contato == "?" || contato.equals("WhatsApp", true) || contato.equals("WhatsApp Business", true)) {
+        val nomesIgnorar = setOf("?", "whatsapp", "whatsapp business", "você", "voce", "you", "eu", "me")
+        if (contato.isEmpty() || contato.lowercase() in nomesIgnorar) {
             diag("Notificação do WhatsApp sem nome de contato (\"$titulo\"): ignorada")
             return
         }

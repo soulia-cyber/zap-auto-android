@@ -65,7 +65,8 @@ object Atendente {
 
         try {
             val conversa = hist.ultimas(contato, 15).map { it.deCliente to textoParaIA(it.texto) }
-            val r = Gemini(cfg).responder(conversa)
+            val ia = Gemini(cfg)
+            val r = ia.responder(conversa)
             var texto = r.texto
             val precisaHumano = texto.contains("[ATENDENTE]")
             texto = texto.replace("[ATENDENTE]", "").trim()
@@ -81,6 +82,7 @@ object Atendente {
             }
 
             enviar(ctx, contato, acao, texto, hist)
+            hist.log("   (IA usada: ${ia.modeloUsado})")
             if (r.consultas.isNotEmpty()) hist.log("$contato: consultou ${r.consultas.joinToString()}")
             if (precisaHumano) {
                 cfg.pausar(contato)
